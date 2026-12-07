@@ -637,7 +637,7 @@ static void updateSnapshot(uint32_t now) {
   char f[8];
   // US = vehicle HC-SR04 gives no echo pulse at all (sensor, 5 V or ECHO divider), CAR = it has seen a "vehicle"
   // for minutes (something parked in front of it, or carCm larger than the empty-lane distance).
-  for (CarSensor *c : cars) {
+  if (USE_ULTRASONIC) for (CarSensor *c : cars) {
     if (c->deadN >= US_FAULT_READINGS) { snprintf(f, sizeof(f), "US-%c ", c->tag); strlcat(faults, f, sizeof(faults)); }
     if (c->carSinceMs && now - c->carSinceMs > GATE_STUCK_MS) { snprintf(f, sizeof(f), "CAR-%c ", c->tag); strlcat(faults, f, sizeof(faults)); }
   }
@@ -1142,6 +1142,28 @@ static void usbWifi(const String &payload) {
            jsonEsc(S.ssid[0], e, sizeof(e)) + "\"}");
 }
 
+// ---- telemetry and commands over USB (USE_WIFI 0) ------------------------
+static uint32_t hostSeenMs = 0;        // last "@cmd" answer from tools/usb_bridge.py (0 = never)
+static long usbSentAck = 0;            // ack carried by the last "@T" line
+
+static void usbCommand(const String &r) {
+  hostSeenMs = millis();
+  // The bridge answers every "@T" line with one "@cmd": the server has now seen usbSentAck, so a reboot /
+  // factory reset that waited for it can go ahead (same rule as the WiFi POST).
+  if (factoryAfterAck && usbSentAck == factoryAfterAck) {
+    Serial.println("[CONFIG] Factory reset - clearing stored settings");
+    prefs.clear();
+    delay(200);
+    ESP.restart();
+  }
+  if (rebootAfterAck && usbSentAck == rebootAfterAck) {
+    Serial.println("[CONFIG] Reboot requested from the dashboard");
+    delay(200);
+    ESP.restart();
+  }
+  handleCommand(r);
+}
+
 static void serialPoll() {
   static char buf[1024];
   static size_t len = 0;
@@ -1164,23 +1186,25 @@ static void serialPoll() {
     if (line.startsWith("@info")) usbReply(usbInfo());
     else if (line.startsWith("@scan")) usbScan();
     else if (line.startsWith("@wifi ")) usbWifi(line.substring(6));
+    else if (line.startsWith("@cmd ")) usbCommand(line.substring(5));
     else usbReply("{\"t\":\"error\",\"msg\":\"unknown command\"}");
   }
 }
 
 // ---- telemetry ----------------------------------------------------------
-static bool postTelemetry() {
-  static char body[2560];
+static char body[2560];
+// Fills `body` with the telemetry JSON and returns the ack id it carries.
+static long buildTelemetry() {
   const long sentAck = ackId;   // handleCommand() may change ackId while we are in here
   Snapshot s;
   portENTER_CRITICAL(&snapMux);
   s = snap;
   portEXIT_CRITICAL(&snapMux);
 
-  String ip = WiFi.localIP().toString();
+  String ip = USE_WIFI ? WiFi.localIP().toString() : String("USB");
   char eName[52], eSsid[70], eHost[84], eNet[70];
   jsonEsc(S.name, eName, sizeof(eName));
-  jsonEsc(WiFi.SSID().c_str(), eSsid, sizeof(eSsid));
+  jsonEsc(USE_WIFI ? WiFi.SSID().c_str() : "USB", eSsid, sizeof(eSsid));
   jsonEsc(S.host, eHost, sizeof(eHost));
   uint8_t tOut = testOut;
   int32_t tMs = (int32_t)(testUntilMs - millis());
@@ -1197,7 +1221,7 @@ static bool postTelemetry() {
       "\"vbat\":%.2f,"
       "\"pvOk\":%s,\"batOk\":%s,\"sun\":%s,\"pvV\":%.2f,\"pvmA\":%.0f,\"batV\":%.2f,\"batmA\":%.0f,\"batPct\":%d,\"chg\":\"%s\","
       "\"sig\":\"%s\",\"signC\":\"%s\",\"signW\":\"%s\",\"signA\":\"%s\",\"signB\":\"%s\",\"buzz\":\"%s\",\"faults\":\"%s\",",
-      eName, macText, FW_VERSION, ip.c_str(), eSsid, eHost, S.port, WiFi.RSSI(), (unsigned long)(millis() / 1000),
+      eName, macText, FW_VERSION, ip.c_str(), eSsid, eHost, S.port, USE_WIFI ? WiFi.RSSI() : 0, (unsigned long)(millis() / 1000),
       bootReason, apName, ackId, alertOn ? T : B, TEST_NAMES[tOut], (unsigned long)tLeft, tOut == T_LEDS ? (int)outLed : -1,
       STATE_NAMES[s.state], s.hazard, (unsigned long)s.hazardSec,
       s.camel ? T : B, s.camelDir, s.irA ? T : B, s.irB ? T : B,
@@ -1218,7 +1242,11 @@ static bool postTelemetry() {
   for (uint8_t i = 0; i < S.nNets && k < (int)sizeof(body) - 80; i++)
     k += snprintf(body + k, sizeof(body) - k, "%s\"%s\"", i ? "," : "", jsonEsc(S.ssid[i], eNet, sizeof(eNet)));
   snprintf(body + k, sizeof(body) - k, "]}");
+  return sentAck;
+}
 
+static bool postTelemetry() {
+  const long sentAck = buildTelemetry();
   HTTPClient http;
   // A cloud dashboard (HTTPS) needs a TLS handshake on every POST and sits on the internet: allow longer.
   // The certificate is not checked (setInsecure) - acceptable for this school model, see docs/DEPLOY_CLOUD.id.md.
@@ -1250,6 +1278,24 @@ static bool postTelemetry() {
 static void netTask(void *) {
   uint32_t lastPost = 0, lastNetLog = 0;
   uint8_t postFails = 0;
+
+  if (!USE_WIFI) {
+    // USB only: no WiFi, no dashboard needed. Telemetry goes out as one "@T {json}" line per second (single
+    // write, so a log line from the other core cannot split it); the PC bridge answers with "@cmd {json}".
+    for (;;) {
+      serialPoll();
+      uint32_t now = millis();
+      if (now - lastPost >= TELEMETRY_INTERVAL_MS) {
+        lastPost = now;
+        usbSentAck = buildTelemetry();
+        String o = String("@T ") + body + "\n";
+        Serial.print(o);
+      }
+      wifiOnline = hostSeenMs && (now - hostSeenMs) < 5000;   // status LED: steady = PC bridge is answering
+      dashboardOk = wifiOnline;
+      vTaskDelay(pdMS_TO_TICKS(25));
+    }
+  }
 
   for (;;) {
     if (apActive) portal.handleClient();
@@ -1341,12 +1387,14 @@ void setup() {
 
   // Vehicle HC-SR04: TRIG out, ECHO in (timed by an interrupt). The pull-down keeps an unplugged ECHO from
   // floating and flooding the CPU with interrupts (it then reads "no echo" = fault US-A / US-B).
+#if USE_ULTRASONIC
   for (CarSensor *c : cars) {
     pinMode(c->trig, OUTPUT);
     digitalWrite(c->trig, LOW);
     pinMode(c->echo, INPUT_PULLDOWN);
     attachInterruptArg(digitalPinToInterrupt(c->echo), echoIsr, c, CHANGE);
   }
+#endif
   // Camel IR modules drive their output themselves; the pull-up only keeps an unplugged input from
   // floating (an unplugged IR then reads "clear").
   pinMode(PIN_CAMEL_IR_A, CAMEL_IR_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
@@ -1361,11 +1409,14 @@ void setup() {
   ledsWrite(0);
   if (S.buzzer) { writeOut(PIN_BUZZER, true, BUZZER_ACTIVE_HIGH); delay(80); writeOut(PIN_BUZZER, false, BUZZER_ACTIVE_HIGH); }
 
+  if (!USE_WIFI) WiFi.mode(WIFI_OFF);
+  else {
   WiFi.mode(WIFI_STA);
   // No modem sleep: with power save on, a phone hotspot saw up to ~240 ms replies and lost
   // packets (measured on the fire-alarm project, 2026-09-21). Costs ~80 mA — fine on USB power.
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
+  }
 
   memset(&snap, 0, sizeof(snap));
   bootMs = millis();
@@ -1373,13 +1424,19 @@ void setup() {
 
   Serial.printf("Device \"%s\" · %u saved WiFi network(s)\n", S.name, S.nNets);
   for (uint8_t i = 0; i < S.nNets; i++) Serial.printf("  %u. \"%s\"\n", i + 1, S.ssid[i]);
+  if (USE_WIFI) {
   Serial.printf("Dashboard: %s\n", netUrl[0] ? netUrl : "(auto-discover by UDP broadcast)");
   Serial.printf("If nothing connects, join WiFi \"%s\" (password \"%s\") and open http://192.168.4.1\n", apName, AP_PASS);
+  } else Serial.println("WiFi OFF (USE_WIFI 0): telemetry over USB as \"@T {json}\" lines - run tools/usb_bridge.py to feed the dashboard");
   Serial.println("Or connect over USB: dashboard Settings -> Network -> Configure over USB (type @info here to test)");
   Serial.printf("Camel gate: IR A %s (D%u), IR B %s (D%u) · IR confirm %u x 50 ms · hold %u s\n",
                 S.useA ? "on" : "off", PIN_CAMEL_IR_A, S.useB ? "on" : "off", PIN_CAMEL_IR_B, S.confirm, S.holdSec);
+#if USE_ULTRASONIC
   Serial.printf("Vehicle sensors (HC-SR04, 400 m points): A D%u/D%u, B D%u/D%u · car when <= %u cm across the lane\n",
                 PIN_CAR_A_TRIG, PIN_CAR_A_ECHO, PIN_CAR_B_TRIG, PIN_CAR_B_ECHO, S.carCm);
+#else
+  Serial.println("Vehicle sensors (HC-SR04): DISABLED (USE_ULTRASONIC 0) - camel detection uses the IR gate only");
+#endif
 }
 
 void loop() {
@@ -1389,7 +1446,7 @@ void loop() {
 
   // Each vehicle HC-SR04 every 50 ms, A and B taking turns 25 ms apart so they never hear each other;
   // the camel gate (2 IR) every 50 ms.
-  if (now - lastSample >= 25) {
+  if (USE_ULTRASONIC && now - lastSample >= 25) {
     lastSample = now;
     sampleCar(turnB ? uB : uA, now);
     turnB = !turnB;

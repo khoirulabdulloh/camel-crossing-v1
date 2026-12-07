@@ -36,6 +36,12 @@
    sensors and the local/cloud dashboard modes are unchanged. Consequences: the 300/200/100 m signs + camel sign **flash 1 Hz** while a camel crosses (2.4.1, user request 2026-11-12: no car
    dependence; they do NOT go fast any more); a car at EITHER 400 m sensor only raises DANGER + buzzer. Not yet compiled for the ESP32 in this environment (no
    arduino-cli) — compile + hardware-test before trusting it. Proposal updated to **v3.4** (`make_proposal.js`, PNGs in `proposal/images/` re-rendered).
+8. **2026-11-16 (user, Indonesian): ultrasonic off + USB-only.** `USE_ULTRASONIC 0` (sensors_config.h) switches the two HC-SR04 off (no sampling,
+   no echo interrupts, no `US-x`/`CAR-x` faults; code kept, set 1 to restore). `USE_WIFI 0` (default): WiFi off, `netTask` prints `@T {telemetry json}`
+   once a second and accepts `@cmd {json}`; `tools/usb_bridge.py` (`START_USB_BRIDGE.bat`) relays it to the dashboard `/api/telemetry` over COM and
+   sends the answer back. One program per COM port: close the Serial Monitor first, stop the bridge before uploading. The road logic never depends on
+   WiFi or a host (there is no fail-safe mode in the firmware). Flashed and tested on COM7 with a mock server (alert on/off + acks OK); the real
+   dashboard was not running during the test. Set `USE_WIFI 1` for the old HTTP behaviour.
 
 ## What it is (firmware 2.4.0; the bullets below still describe 2.3.1 where history item 7 does not override them)
 - **Sensor pins/defaults live in `sensors_config.h`** (new, `#ifndef`-guarded). `config.h` holds the user's real WiFi password:

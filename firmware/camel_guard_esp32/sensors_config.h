@@ -17,6 +17,20 @@
  */
 #pragma once
 
+// ---- USE_ULTRASONIC: 0 = the two HC-SR04 vehicle sensors are switched off (not sampled, no interrupts, no
+//      US-/CAR- faults); camel detection uses the IR gate only. Set to 1 to bring them back.
+// ---- USE_WIFI: 0 = WiFi is off. The ESP32 runs on its own and talks to the PC over USB only: it prints one
+//      "@T {json}" telemetry line per second and accepts "@cmd {json}" lines; tools/usb_bridge.py links that to
+//      the dashboard. 1 = the old WiFi behaviour (HTTP POST to the dashboard). Nothing in the road logic
+//      depends on a host or on WiFi either way.
+#ifndef USE_WIFI
+#define USE_WIFI 0
+#endif
+
+#ifndef USE_ULTRASONIC
+#define USE_ULTRASONIC 0
+#endif
+
 // ---- vehicle sensors: HC-SR04 (VCC 5 V). ECHO is a 5 V signal: ALWAYS through a divider
 //      ECHO -> 1 kOhm -> GPIO, GPIO -> 2 kOhm -> GND  (5 V x 2/3 = 3.3 V), or a level shifter.
 //      Same pins as the old camel HC-SR04, so the dividers already on the board stay.

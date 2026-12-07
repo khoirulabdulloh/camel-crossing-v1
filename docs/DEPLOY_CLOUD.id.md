@@ -20,8 +20,8 @@ salah satu untuk ESP32.
 - Tab Settings → Firmware & Ports (compile/upload, port, firewall) hanya berfungsi di laptop, tidak di cloud.
 
 ## 1. Akun Render
-1. Buka https://render.com → **Get Started** → daftar dengan **GitHub** (akun SkillsHUB-Electronics).
-2. Izinkan Render membaca repo `SkillsHUB-Electronics/camel-crossing-v1`.
+1. Buka https://render.com → **Get Started** → daftar dengan **GitHub** (akun khoirulabdulloh).
+2. Izinkan Render membaca repo `khoirulabdulloh/camel-crossing-v1`.
 
 ## 2. Buat layanan dari `render.yaml`
 1. Render Dashboard → **New** → **Blueprint** → pilih repo `camel-crossing-v1` (branch `main`).
